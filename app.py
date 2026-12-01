@@ -18,16 +18,6 @@ Run:
     python3 app.py
 """
 
-# ============================================================
-# PRELIMINARY RECALIBRATION NOTE
-# ============================================================
-# This version includes FGD-informed and field-data-informed calibration.
-# Main changes:
-# 1) More stable semantic membership thresholds for 0-100 variables.
-# 2) Rule-priority weighting for seaweed, net fishing, and floating lift-net.
-# 3) Random Forest is trained to predict positive recommendation/reward.
-# 4) Fuzzy score and hybrid fuzzy-RF score are calculated for each evaluation.
-
 from pathlib import Path
 import random
 import hashlib
@@ -92,7 +82,7 @@ fuzz = SimpleFuzz()
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
 
-from flask import Flask, render_template, request
+from flask import Flask, render_template, render_template_string, request
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -208,15 +198,19 @@ def ensure_activity_sample_data(activity_key):
     """
     Creates separate sample data for each activity.
     Later, replace these files with real activity-specific field data.
-    If an older sample file exists but does not match the current features,
-    it will be regenerated automatically.
+    Existing data with an incompatible schema is never overwritten.
+    Missing files still generate demonstration data (legacy behaviour).
     """
     path = DATA_DIR / f"{activity_key}_sample_data.csv"
     cfg = ACTIVITIES[activity_key]
     features = list(cfg["features"].keys())
 
     if _valid_sample_file(path, features):
-        return clean_activity_dataframe(pd.read_csv(path), activity_key) if "clean_activity_dataframe" in globals() else pd.read_csv(path)
+        return pd.read_csv(path)
+
+    if path.exists():
+        raise ValueError(f"CSV tidak valid: {path}. Perbaiki skema; file asli tidak ditimpa.")
+    print(f"PERINGATAN: {path.name} tidak tersedia; membuat data simulasi, bukan data survei.")
 
     seed_map = {
         "seaweed": 101,
@@ -328,104 +322,36 @@ def ensure_activity_sample_data(activity_key):
     return df
 
 
-# ============================================================
-# 2A. PRELIMINARY CALIBRATION SETTINGS
-# ============================================================
-
-# Semantic membership thresholds avoid unstable quantile-based membership when
-# several field variables have low variation or many repeated values.
-# These are suitable for 0-100 questionnaire scores.
-SEMANTIC_MEMBERSHIP = {
-    "low": [0, 0, 25, 45],
-    "medium": [30, 50, 70],
-    "high": [55, 75, 100, 100],
-}
-
-# Hybrid weights were selected from the preliminary field-data calibration.
-# Use module-specific weights when possible; use the pooled value as fallback.
-HYBRID_WEIGHTS = {
-    "seaweed": {"fuzzy": 0.582, "rf": 0.418},
-    "net_fishing": {"fuzzy": 0.375, "rf": 0.625},
-    "floating_liftnet": {"fuzzy": 0.635, "rf": 0.365},
-    "pooled": {"fuzzy": 0.459, "rf": 0.541},
-}
-
-
-def clean_activity_dataframe(df, activity_key):
-    """Ensure field data are numeric and safe for fuzzy/RF processing."""
-    features = list(ACTIVITIES[activity_key]["features"].keys())
-    df = df.copy()
-
-    for feature in features:
-        df[feature] = pd.to_numeric(df[feature], errors="coerce")
-        fill_value = df[feature].median()
-        if pd.isna(fill_value):
-            fill_value = 50
-        df[feature] = df[feature].fillna(fill_value).clip(0, 100)
-
-    if "outcome_high_risk" in df.columns:
-        df["outcome_high_risk"] = pd.to_numeric(df["outcome_high_risk"], errors="coerce").fillna(0).astype(int)
-    if "outcome_good_performance" in df.columns:
-        df["outcome_good_performance"] = pd.to_numeric(df["outcome_good_performance"], errors="coerce").fillna(0).astype(int)
-    if "reward" in df.columns:
-        df["reward"] = pd.to_numeric(df["reward"], errors="coerce").fillna(-1)
-
-    return df
-
-
 def build_adaptive_params(df, activity_key):
-    """Build FGD-informed membership functions.
-
-    Earlier versions used per-dataset quartiles. That can overfit small or
-    low-variance survey data. This calibrated version uses stable semantic
-    thresholds and retains quartiles as metadata for reporting.
-    """
-    df = clean_activity_dataframe(df, activity_key)
     params = {}
     for feature in ACTIVITIES[activity_key]["features"]:
         q25 = float(df[feature].quantile(0.25))
         q50 = float(df[feature].quantile(0.50))
         q75 = float(df[feature].quantile(0.75))
         params[feature] = {
-            "low": SEMANTIC_MEMBERSHIP["low"],
-            "medium": SEMANTIC_MEMBERSHIP["medium"],
-            "high": SEMANTIC_MEMBERSHIP["high"],
+            "low": [0, 0, round(q25, 2), round(q50, 2)],
+            "medium": [round(q25, 2), round(q50, 2), round(q75, 2)],
+            "high": [round(q50, 2), round(q75, 2), 100, 100],
             "q25": round(q25, 2),
             "q50": round(q50, 2),
             "q75": round(q75, 2),
-            "calibration": "FGD-informed semantic thresholds",
         }
     return params
 
 
 def train_activity_ml_model(df, activity_key):
-    """Train RF to estimate positive recommendation probability.
-
-    Target = 1 means positive/recommended decision. This aligns RF with the
-    final hybrid score instead of predicting only high-risk status.
-    """
     features = list(ACTIVITIES[activity_key]["features"].keys())
-    df = clean_activity_dataframe(df, activity_key)
     X = df[features]
-
-    if "reward" in df.columns:
-        y = (df["reward"] > 0).astype(int)
-    elif "outcome_good_performance" in df.columns:
-        y = df["outcome_good_performance"].astype(int)
-    elif "outcome_high_risk" in df.columns:
-        y = (1 - df["outcome_high_risk"].astype(int)).astype(int)
-    else:
-        y = (df[features].mean(axis=1) >= 60).astype(int)
+    y = df["outcome_high_risk"]
 
     if len(set(y)) < 2:
         y = (df[features].mean(axis=1) >= 60).astype(int)
 
-    stratify_y = y if len(set(y)) > 1 and min(y.value_counts()) >= 2 else None
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.25, random_state=42, stratify=stratify_y
+        X, y, test_size=0.25, random_state=42, stratify=y
     )
 
-    model = RandomForestClassifier(n_estimators=120, max_depth=6, random_state=42, n_jobs=-1)
+    model = RandomForestClassifier(n_estimators=80, max_depth=6, random_state=42, n_jobs=-1)
     model.fit(X_train, y_train)
     accuracy = float(model.score(X_test, y_test))
 
@@ -537,39 +463,194 @@ def category(score):
     return "tinggi"
 
 
-def decision_category(score):
-    """Operational decision category for 0-100 final suitability scores."""
-    score = float(score)
-    if score < 35:
-        return "tidak layak / tunda"
-    if score < 60:
-        return "waspada / kurang ideal"
-    if score < 80:
-        return "layak"
-    return "sangat layak"
+# ============================================================
+# FIELD-BASED FES EXTENSION (2026-12, candidate rules)
+# Context inputs are deliberately separate from ACTIVITIES['features']:
+# they are not Random Forest predictors and do not change the CSV schema.
+# ============================================================
+FES_VERSION = '2026.12-field-v1'
+FIELD_MODULES = {'seaweed', 'net_fishing', 'floating_liftnet', 'hook_fishing'}
+# Provisional semantic thresholds on the original ordinal 0–100 scales.
+# They are NOT measured wave heights, certified vessel limits or fitted cutoffs.
+CRITICAL_QUALITY = 25
+CAUTION_QUALITY = 40
 
 
-def calculate_fuzzy_decision_score(fuzzy_result):
-    """Combine fuzzy performance and inverse risk into one decision score."""
-    performance = float(fuzzy_result["performance_score"])
-    low_risk_component = 100 - float(fuzzy_result["risk_score"])
-    return round(0.60 * performance + 0.40 * low_risk_component, 2)
+def field_option(label, choices):
+    return (label, {'unknown': 'Belum diketahui / belum diperiksa', **choices})
 
 
-def positive_probability(model, X_new):
-    """Return probability for class 1 even when class order is not guaranteed."""
-    proba = model.predict_proba(X_new)[0]
-    classes = list(model.classes_)
-    if 1 in classes:
-        return float(proba[classes.index(1)])
-    return float(proba[-1])
+TRIP_CONTEXT = {
+    'safety': field_option('Keselamatan lokasi, perjalanan dan prakiraan cuaca', {
+        'acceptable': 'Tidak ada bahaya yang diketahui setelah pemeriksaan',
+        'hazard': 'Berbahaya / di luar kemampuan armada'}),
+    'stage': field_option('Tahap operasi', {'before': 'Sebelum berangkat', 'during': 'Sedang di laut'}),
+    'fuel': field_option('Kecukupan BBM untuk trip dan kembali dengan cadangan', {
+        'adequate': 'Cukup untuk rencana dan cadangan', 'limited': 'Tidak cukup untuk rencana saat ini', 'none': 'Tidak tersedia / tidak dapat digunakan'}),
+    'engine': field_option('Kesiapan mesin dan perlengkapan keselamatan penting', {
+        'ready': 'Siap dan telah diperiksa', 'degraded': 'Ada gangguan, kapasitas tersisa perlu diverifikasi', 'unsafe': 'Tidak layak / komponen kritis gagal'}),
+    'margin': field_option('Perkiraan pendapatan dikurangi biaya trip (sebelum berangkat)', {
+        'positive': 'Diperkirakan menguntungkan', 'uncertain': 'Belum pasti', 'negative': 'Diperkirakan tidak menutup biaya'}),
+    'alternative': field_option('Alternatif lokasi/waktu yang lebih terlindung', {
+        'available': 'Tersedia, perlu diperiksa kembali', 'unavailable': 'Tidak tersedia'}),
+}
+FIELD_CONTEXT = {
+    'hook_fishing': {**TRIP_CONTEXT, 'target': field_option('Ikan sasaran', {'demersal': 'Ikan dasar/demersal', 'pelagic': 'Pelagis', 'other': 'Lainnya'})},
+    'net_fishing': {**TRIP_CONTEXT, 'net_type': field_option('Jenis jaring', {'purse_seine': 'Jaring lingkar/bobo', 'other': 'Jenis lain'}),
+                    'moon': field_option('Kecerahan bulan', {'bright': 'Terang', 'other': 'Tidak terang'})},
+    'floating_liftnet': {**TRIP_CONTEXT, 'catch_report': field_option('Informasi terkini tentang potensi tangkapan dari nelayan/operasi sebelumnya', {
+        'poor': 'Indikasi kuat hasil sangat rendah / tidak ada', 'promising': 'Indikasi mendukung', 'uncertain': 'Informasi belum cukup / bertentangan'})},
+    'seaweed': {
+        'access': field_option('Keselamatan akses ke kebun', {'acceptable': 'Tidak ada bahaya yang diketahui setelah pemeriksaan', 'hazard': 'Akses berbahaya / cuaca tidak aman'}),
+        'site': field_option('Kondisi lokasi saat ini dan pilihan lokasi lain', {'suitable': 'Lokasi saat ini sesuai', 'relocate': 'Lokasi saat ini kurang sesuai; ada alternatif potensial', 'no_alternative': 'Lokasi kurang sesuai; belum ada alternatif'}),
+        'disease_trend': field_option('Perkembangan gejala penyakit', {'stable': 'Tidak ada gejala / stabil', 'mild': 'Ringan dan dapat dipantau', 'worsening': 'Memburuk / menyebar'}),
+        'supervision': field_option('Rencana pengawasan tanaman', {'available': 'Pengawasan tersedia', 'short': 'Jeda singkat', 'extended': 'Jeda panjang tanpa pengawas'}),
+        'harvest': field_option('Kesiapan panen', {'ready': 'Siap panen', 'not_ready': 'Belum siap panen'}),
+        'attachment': field_option('Kesesuaian teknik ikat dengan morfologi bibit', {'suitable': 'Sesuai', 'difficult': 'Sulit / lambat; perlu penyesuaian'}),
+    },
+}
 
 
-def calculate_hybrid_score(activity_key, fuzzy_score, rf_positive_probability):
-    weights = HYBRID_WEIGHTS.get(activity_key, HYBRID_WEIGHTS["pooled"])
-    rf_score = float(rf_positive_probability) * 100
-    hybrid_score = weights["fuzzy"] * float(fuzzy_score) + weights["rf"] * rf_score
-    return round(hybrid_score, 2), round(rf_score, 2), weights
+def normalize_field_context(activity, context=None):
+    context = context or {}
+    result = {}
+    for key, (label, options) in FIELD_CONTEXT.get(activity, {}).items():
+        value = context.get(key, 'unknown')
+        if value not in options:
+            raise ValueError(f'Pilihan tidak valid: {label}')
+        result[key] = value
+    return result
+
+
+def field_decision(activity, values, risk, performance, context=None, coverage=True):
+    """Non-compensatory decision layer on top of retained fuzzy inference.
+
+    Risk/feasibility are ordinal indices, not probabilities. Context can limit
+    feasibility or raise composite risk, but cannot grant safety clearance.
+    Thresholds and rules are proposed expert rules, not empirically calibrated.
+    """
+    c = normalize_field_context(activity, context)
+    findings = []
+    # Each finding: priority, rule ID, dimension, explanation, risk floor, feasibility cap.
+    def flag(priority, rule, dimension, message, floor=40, cap=69):
+        findings.append((priority, rule, dimension, message, floor, cap))
+    v = values
+    if activity != 'seaweed':
+        safety_fields = ['sea_condition'] if activity != 'floating_liftnet' else ['wave_condition', 'wind_condition', 'weather_condition']
+        worst = min(v[f] for f in safety_fields)
+        if c['safety'] == 'hazard' or worst <= CRITICAL_QUALITY:
+            flag(100, 'F01', 'keselamatan', 'Kondisi laut/cuaca berbahaya atau skor sangat buruk. Jangan berangkat; bila di laut, hentikan operasi secara aman dan cari bantuan/perlindungan sesuai kondisi.', 70, 39)
+        elif worst <= CAUTION_QUALITY:
+            flag(75, 'F02', 'keselamatan', 'Kondisi laut/cuaca kurang mendukung. Tunda keputusan sampai kondisi rute, prakiraan dan batas kemampuan armada diperiksa.')
+        if c['engine'] == 'unsafe':
+            flag(95, 'F03', 'operasional', 'Mesin/perlengkapan keselamatan kritis tidak siap. Jangan berangkat; bila di laut, prioritaskan keselamatan dan bantuan.', 70, 39)
+        elif c['engine'] == 'degraded':
+            flag(75, 'F04', 'operasional', 'Verifikasi kapasitas mesin tersisa dan kesiapan keselamatan; jangan menganggap jumlah mesin yang berfungsi saja sebagai jaminan aman.')
+        if c['fuel'] == 'none':
+            flag(90, 'F05', 'operasional', 'BBM tidak tersedia. Jangan berangkat; bila di laut, prioritaskan kembali secara aman atau minta bantuan.', 70, 39)
+        elif c['fuel'] == 'limited':
+            flag(85, 'F06', 'operasional', 'BBM tidak cukup untuk rencana dan cadangan. Jangan jalankan rencana saat ini; evaluasi ulang rute lebih pendek hanya jika BBM pulang dan cadangan memadai.', 70, 39)
+        if activity == 'net_fishing':
+            if v['net_condition'] <= CRITICAL_QUALITY or v['crew_availability'] <= CRITICAL_QUALITY:
+                flag(85, 'N01', 'operasional', 'Kondisi jaring atau ketersediaan ABK sangat rendah. Perbaiki/siapkan kebutuhan operasi sebelum trip.', 70, 39)
+            if v['fishing_ground_potential'] <= 25:
+                flag(55, 'N02', 'produksi', 'Potensi lokasi rendah. Periksa informasi rumpon dan gerombolan ikan sebelum memutuskan trip.')
+            if c['net_type'] == 'purse_seine' and c['moon'] == 'bright':
+                flag(45, 'N03', 'produksi', 'Bulan terang dapat mengurangi hasil jaring bobo; sesuaikan intensitas dengan informasi ikan dan perkiraan pendapatan. Bukan larangan otomatis.', 0, 100)
+        elif activity == 'hook_fishing':
+            if v['hook_line_condition'] <= CRITICAL_QUALITY or v['bait_availability'] <= CRITICAL_QUALITY:
+                flag(80, 'H01', 'operasional', 'Alat pancing atau umpan sangat kurang siap. Siapkan kebutuhan sebelum operasi.', 70, 39)
+            if c['target'] in {'pelagic', 'other'} and v['fish_presence_sign'] <= 25:
+                flag(50, 'H03', 'produksi', 'Tanda keberadaan ikan rendah. Periksa informasi lokasi dan target sebelum mengeluarkan biaya; bukan bukti pasti ikan tidak ada.')
+            if c['target'] == 'demersal':
+                flag(30, 'H02', 'produksi', 'Untuk ikan dasar, tidak adanya tanda permukaan bukan bukti ikan tidak ada; gunakan pengetahuan lokasi dasar dan hasil sebelumnya.', 0, 100)
+        else:
+            if v['current_suitability'] <= CRITICAL_QUALITY:
+                flag(85, 'B01', 'operasional', 'Arus sangat tidak sesuai untuk bagan. Tunda sampai arus dan stabilitas bagan diperiksa.', 70, 39)
+            if c['catch_report'] == 'poor':
+                # Poor catches are a production/economic constraint, not a marine hazard.
+                if c['margin'] == 'positive':
+                    flag(60, 'B02C', 'ekonomi', 'Laporan tangkapan buruk bertentangan dengan perkiraan laba. Verifikasi kedua informasi sebelum operasi.')
+                else:
+                    flag(80, 'B02', 'ekonomi', 'Informasi terkini menunjukkan tangkapan sangat rendah. Tunda operasi rutin dan perbarui informasi nelayan serta biaya sebelum memutuskan.', 70, 39)
+            elif c['catch_report'] in {'unknown', 'uncertain'}:
+                flag(45, 'B03', 'produksi', 'Potensi tangkapan aktual belum terkonfirmasi; periksa laporan nelayan sebelum mengeluarkan biaya.', 0, 100)
+        if c['margin'] == 'negative':
+            flag(80, 'F07', 'ekonomi', 'Pendapatan trip diperkirakan tidak menutup biaya. Tunda atau hitung ulang rencana; risiko ekonomi bukan bukti bahaya laut.', 70, 39)
+        if activity in {'hook_fishing', 'net_fishing'} and v['fuel_cost'] >= 75:
+            flag(50, 'F08', 'ekonomi', 'Biaya BBM tinggi; hitung pendapatan bersih, bukan hanya jumlah tangkapan atau permintaan pasar.', 0 if c['margin'] == 'positive' else 40, 100 if c['margin'] == 'positive' else 69)
+        if activity == 'net_fishing' and v['ice_availability'] <= 25:
+            flag(50, 'N04', 'mutu', 'Es sangat terbatas; pastikan mutu hasil dapat dijaga sebelum berangkat.')
+        # Unknown inputs are explicitly reported, never treated as confirmed safe.
+        required = ['safety', 'stage', 'fuel', 'engine', 'margin'] + (['catch_report'] if activity == 'floating_liftnet' else [])
+        missing = [FIELD_CONTEXT[activity][key][0] for key in required if c[key] in {'unknown', 'uncertain'}]
+    else:
+        if c['access'] == 'hazard':
+            flag(100, 'S01', 'keselamatan', 'Akses ke kebun berbahaya. Tunda kunjungan fisik hingga aman; atur pemantauan dari darat bila memungkinkan.', 70, 39)
+        if c['site'] == 'relocate':
+            flag(60, 'S02', 'produksi', 'Nilai lokasi alternatif sesuai angin, arus dan kondisi perairan setempat; pindah hanya setelah lokasi dan akses aman.')
+        elif c['site'] == 'no_alternative':
+            flag(60, 'S03', 'produksi', 'Lokasi kurang sesuai. Evaluasi penundaan penanaman baru atau tindakan mitigasi yang dapat dilakukan dengan aman.')
+        if c['disease_trend'] == 'worsening':
+            flag(80, 'S04', 'biologis', 'Gejala memburuk/menyebar. Gunakan fitur peringatan dini ice-ice; evaluasi pemilahan, mitigasi dan kemungkinan panen sesuai kondisi.', 70, 39)
+        elif c['disease_trend'] == 'mild' or 40 <= v['disease_risk'] < 75:
+            flag(55, 'S05', 'biologis', 'Tingkatkan pemantauan dan pembersihan epifit/lumpur jika aman; gejala ringan tidak otomatis mengharuskan usaha berhenti.')
+        if v['disease_risk'] >= 75:
+            flag(70, 'S06', 'biologis', 'Skor penyakit tinggi. Verifikasi gejala dengan fitur ice-ice; jangan menunda panen secara otomatis tanpa menilai kondisi tanaman.', 70, 69)
+        if v['weather_risk'] >= 75:
+            flag(65, 'S07', 'lingkungan', 'Risiko cuaca tinggi. Nilai lokasi, perubahan kondisi dan keselamatan akses sebelum tindakan fisik.', 70, 69)
+        if c['supervision'] == 'extended':
+            if c['harvest'] == 'ready':
+                message = 'Jeda panjang tanpa pengawas: pertimbangkan panen sebelum pergi bila aman dan layak secara ekonomi, atau atur penjagaan.'
+            else:
+                message = 'Jeda panjang tanpa pengawas: atur penjagaan/pemeliharaan; nilai kesiapan panen dan risiko kehilangan sebelum memutuskan.'
+            flag(75, 'S08', 'operasional', message, 70, 39)
+        elif c['supervision'] == 'short':
+            flag(35, 'S09', 'operasional', 'Jeda singkat tidak otomatis mengurangi panen. Lanjutkan pemeriksaan ketika akses aman; perhatikan kondisi tanaman.', 0, 100)
+        if c['attachment'] == 'difficult':
+            flag(50, 'S10', 'operasional', 'Uji teknik pengikatan yang cocok dengan bentuk bibit, misalnya tali tunggal; jangan mengganti seluruh metode tanpa uji lokal.', 0, 100)
+        if v['water_condition'] <= 25 or v['seed_quality'] <= 25:
+            flag(70, 'S11', 'produksi', 'Perairan atau kualitas bibit sangat buruk. Evaluasi perbaikan/lokasi/bibit sebelum penanaman baru.', 70, 39)
+        if v['drying_condition'] <= 25:
+            flag(50, 'S12', 'mutu', 'Pengeringan tidak mendukung. Siapkan pengeringan alternatif dan nilai waktu panen sesuai kesehatan tanaman.')
+        missing = [FIELD_CONTEXT[activity][key][0] for key in ['access', 'site', 'disease_trend', 'supervision'] if c[key] == 'unknown']
+    if not findings and (risk >= 70 or performance < 70):
+        flag(25, 'C03', 'fuzzy dasar', 'Indeks fuzzy dasar belum mendukung rencana sepenuhnya. Tinjau indikator yang rendah/berisiko tinggi dan masukkan kondisi yang diperbarui.', 0, 100)
+    if missing:
+        flag(20, 'C01', 'ketidakpastian', 'Data konteks belum lengkap: ' + '; '.join(missing) + '. Skor bukan izin operasi.', 0, 100)
+    if not coverage:
+        flag(65, 'C02', 'ketidakpastian', 'Cakupan aturan fuzzy dasar tidak lengkap; periksa kembali input. Jangan tafsirkan skor netral sebagai kondisi aman.')
+    base_risk, base_performance = risk, performance
+    for _, _, _, _, floor, cap in findings:
+        risk = max(risk, floor)
+        performance = min(performance, cap)
+    findings.sort(key=lambda item: -item[0])
+    if any(p >= 95 for p, *_ in findings):
+        decision = 'tunda_keselamatan'
+        headline = 'Prioritas keselamatan: jangan lakukan operasi yang tidak aman.'
+    elif any(cap <= 39 for _, _, _, _, _, cap in findings) or performance < 40:
+        decision = 'tunda_atau_perbaiki'
+        headline = 'Tunda rencana saat ini atau perbaiki kendala sebelum evaluasi ulang.' if activity != 'seaweed' else 'Sesuaikan/tunda tindakan yang terkendala; jaga kelangsungan tanaman bila aman.'
+    elif risk >= 70 or performance < 70 or any(cap < 100 for _, _, _, _, _, cap in findings) or any(r == 'S10' for _, r, *_ in findings):
+        decision = 'sesuaikan'
+        headline = 'Kelayakan bersyarat: tangani faktor pembatas dan evaluasi ulang.'
+    elif missing:
+        decision = 'verifikasi'
+        headline = 'Potensi mendukung, tetapi verifikasi konteks sebelum memutuskan.'
+    else:
+        decision = 'lanjut_bersyarat'
+        headline = 'Kondisi mendukung secara relatif; lanjutkan hanya jika pemeriksaan setempat dan persyaratan keselamatan terpenuhi.'
+    notes = [x[3] for x in findings]
+    if activity != 'seaweed' and c['alternative'] == 'available' and decision != 'lanjut_bersyarat':
+        notes.append('Alternatif lokasi/waktu boleh dievaluasi ulang secara terpisah setelah rute, cuaca, BBM dan kesiapan armada aman; bukan izin pindah saat berbahaya.')
+    if activity != 'seaweed':
+        notes.append('Jika cuaca memburuk saat operasi, utamakan keselamatan; jangan memaksakan penangkapan demi menutup biaya.')
+    return {'risk_score': round(risk, 2), 'performance_score': round(performance, 2),
+            'risk_category': category(round(risk, 2)), 'performance_category': category(round(performance, 2)),
+            'base_risk_score': round(base_risk, 2), 'base_performance_score': round(base_performance, 2),
+            'decision': decision, 'recommendation': headline + ' ' + ' '.join(notes),
+            'field_rules': [{'id': r, 'dimension': d, 'message': m} for _, r, d, m, _, _ in findings],
+            'missing_context': missing, 'context': c, 'fes_version': FES_VERSION}
 
 
 class ActivityFuzzySystem:
@@ -613,11 +694,8 @@ class ActivityFuzzySystem:
             return 50.0
         return sum(self.OUTPUT_CENTERS[k] * float(v) for k, v in activations.items()) / total
 
-    def _add_activation(self, store, category_name, value, weight=1.0):
-        # weight expresses FGD/data-informed rule priority while preserving
-        # Mamdani-style max aggregation.
-        weighted_value = float(value) * float(weight)
-        store[category_name] = max(store.get(category_name, 0.0), weighted_value)
+    def _add_activation(self, store, category_name, value):
+        store[category_name] = max(store.get(category_name, 0.0), float(value))
 
     def _infer(self, m):
         """Apply the same IF-THEN logic as the old ctrl.Rule block."""
@@ -629,48 +707,46 @@ class ActivityFuzzySystem:
         k = self.activity_key
 
         if k == "seaweed":
-            # FGD/data-informed priority: disease and weather risks dominate,
-            # while market/labor/drying are retained with lower rule priority.
-            add(perf, "high", A(m["seed_quality"]["high"], m["water_condition"]["high"], m["disease_risk"]["low"]), weight=1.10)
-            add(perf, "medium", A(m["seed_quality"]["medium"], m["water_condition"]["medium"]), weight=1.00)
-            add(perf, "low", O(m["seed_quality"]["low"], m["water_condition"]["low"], m["disease_risk"]["high"]), weight=1.15)
-            add(perf, "high", A(m["drying_condition"]["high"], m["market_price"]["high"]), weight=0.65)
-            add(perf, "low", A(m["labor_availability"]["low"], m["weather_risk"]["high"]), weight=0.70)
-            add(risk, "high", O(m["disease_risk"]["high"], m["weather_risk"]["high"]), weight=1.25)
-            add(risk, "medium", O(m["disease_risk"]["medium"], m["weather_risk"]["medium"]), weight=1.10)
-            add(risk, "low", A(m["disease_risk"]["low"], m["weather_risk"]["low"], m["water_condition"]["high"]), weight=1.15)
-            add(risk, "high", A(m["drying_condition"]["low"], m["weather_risk"]["high"]), weight=0.75)
-            add(perf, "medium", m["market_price"]["medium"], weight=0.50)
+            add(perf, "high", A(m["seed_quality"]["high"], m["water_condition"]["high"], m["disease_risk"]["low"]))
+            add(perf, "medium", A(m["seed_quality"]["medium"], m["water_condition"]["medium"]))
+            add(perf, "low", O(m["seed_quality"]["low"], m["water_condition"]["low"], m["disease_risk"]["high"]))
+            add(perf, "high", A(m["drying_condition"]["high"], m["market_price"]["high"]))
+            add(perf, "low", A(m["labor_availability"]["low"], m["weather_risk"]["high"]))
+            add(risk, "high", O(m["disease_risk"]["high"], m["weather_risk"]["high"]))
+            add(risk, "medium", O(m["disease_risk"]["medium"], m["weather_risk"]["medium"]))
+            add(risk, "low", A(m["disease_risk"]["low"], m["weather_risk"]["low"], m["water_condition"]["high"]))
+            add(risk, "high", A(m["drying_condition"]["low"], m["weather_risk"]["high"]))
+            add(perf, "medium", m["market_price"]["medium"])
+            add(risk, "medium", O(m["labor_availability"]["low"], m["water_condition"]["low"], m["drying_condition"]["low"]))
+            add(perf, "medium", A(m["water_condition"]["high"], m["disease_risk"]["medium"]))
 
         elif k == "net_fishing":
-            # FGD/data-informed priority: fishing ground potential, sea condition,
-            # and crew availability receive stronger weights.
-            add(perf, "high", A(m["sea_condition"]["high"], m["fishing_ground_potential"]["high"], m["net_condition"]["high"]), weight=1.25)
-            add(perf, "medium", A(m["sea_condition"]["medium"], m["fishing_ground_potential"]["medium"]), weight=1.05)
-            add(perf, "low", O(m["sea_condition"]["low"], m["net_condition"]["low"], m["fishing_ground_potential"]["low"]), weight=1.20)
-            add(perf, "high", A(m["market_demand"]["high"], m["fishing_ground_potential"]["high"]), weight=0.70)
-            add(perf, "low", A(m["fuel_cost"]["high"], m["market_demand"]["low"]), weight=0.75)
-            add(risk, "high", O(m["sea_condition"]["low"], m["fuel_cost"]["high"]), weight=1.10)
-            add(risk, "medium", O(m["sea_condition"]["medium"], m["fuel_cost"]["medium"]), weight=1.00)
-            add(risk, "low", A(m["sea_condition"]["high"], m["fuel_cost"]["low"], m["ice_availability"]["high"]), weight=1.00)
-            add(risk, "high", A(m["crew_availability"]["low"], m["sea_condition"]["low"]), weight=1.15)
-            add(perf, "medium", m["fishing_ground_potential"]["medium"], weight=1.10)
+            add(perf, "high", A(m["sea_condition"]["high"], m["fishing_ground_potential"]["high"], m["net_condition"]["high"]))
+            add(perf, "medium", A(m["sea_condition"]["medium"], m["fishing_ground_potential"]["medium"]))
+            add(perf, "low", O(m["sea_condition"]["low"], m["net_condition"]["low"], m["fishing_ground_potential"]["low"]))
+            add(perf, "high", A(m["market_demand"]["high"], m["fishing_ground_potential"]["high"]))
+            add(perf, "low", A(m["fuel_cost"]["high"], m["market_demand"]["low"]))
+            add(risk, "high", O(m["sea_condition"]["low"], m["fuel_cost"]["high"]))
+            add(risk, "medium", O(m["sea_condition"]["medium"], m["fuel_cost"]["medium"]))
+            add(risk, "low", A(m["sea_condition"]["high"], m["fuel_cost"]["low"], m["ice_availability"]["high"]))
+            add(risk, "high", A(m["crew_availability"]["low"], m["sea_condition"]["low"]))
+            add(perf, "medium", m["fishing_ground_potential"]["medium"])
+            add(risk, "medium", O(m["net_condition"]["low"], m["crew_availability"]["low"], m["ice_availability"]["low"]))
+            add(risk, "high", A(m["fishing_ground_potential"]["low"], m["fuel_cost"]["high"]))
+            add(perf, "low", m["crew_availability"]["low"])
 
         elif k == "floating_liftnet":
-            # FGD/data-informed priority: depth and moon phase are emphasized;
-            # operational safety remains controlled by current/wave/wind/weather.
-            add(perf, "high", A(m["depth_condition"]["high"], m["moon_phase_suitability"]["high"]), weight=1.30)
-            add(perf, "high", A(m["depth_condition"]["high"], m["moon_phase_suitability"]["high"], m["water_color"]["high"]), weight=1.25)
-            add(perf, "high", A(m["current_suitability"]["high"], m["wave_condition"]["high"], m["wind_condition"]["high"], m["moon_phase_suitability"]["high"]), weight=1.00)
-            add(perf, "high", A(m["water_clarity"]["high"], m["water_color"]["high"], m["weather_condition"]["high"]), weight=1.05)
-            add(perf, "high", A(m["sst_suitability"]["high"], m["depth_condition"]["high"], m["salinity_stability"]["high"]), weight=0.70)
-            add(perf, "medium", A(m["current_suitability"]["medium"], m["wave_condition"]["medium"], m["moon_phase_suitability"]["medium"]), weight=1.00)
-            add(perf, "low", O(m["current_suitability"]["low"], m["wave_condition"]["low"], m["wind_condition"]["low"], m["weather_condition"]["low"]), weight=1.20)
-            add(risk, "high", O(m["current_suitability"]["low"], m["wave_condition"]["low"], m["wind_condition"]["low"]), weight=1.20)
-            add(risk, "high", A(m["moon_phase_suitability"]["low"], m["water_clarity"]["low"]), weight=0.95)
-            add(risk, "medium", O(m["weather_condition"]["medium"], m["salinity_stability"]["medium"], m["sst_suitability"]["medium"]), weight=0.70)
-            add(risk, "low", A(m["current_suitability"]["high"], m["wave_condition"]["high"], m["wind_condition"]["high"], m["weather_condition"]["high"]), weight=1.10)
-            add(perf, "medium", A(m["depth_condition"]["medium"], m["water_color"]["medium"]), weight=1.10)
+            add(perf, "high", A(m["current_suitability"]["high"], m["wave_condition"]["high"], m["wind_condition"]["high"], m["moon_phase_suitability"]["high"]))
+            add(perf, "high", A(m["water_clarity"]["high"], m["water_color"]["high"], m["weather_condition"]["high"]))
+            add(perf, "high", A(m["sst_suitability"]["high"], m["depth_condition"]["high"], m["salinity_stability"]["high"]))
+            add(perf, "medium", A(m["current_suitability"]["medium"], m["wave_condition"]["medium"], m["moon_phase_suitability"]["medium"]))
+            add(perf, "low", O(m["current_suitability"]["low"], m["wave_condition"]["low"], m["wind_condition"]["low"], m["weather_condition"]["low"]))
+            add(risk, "high", O(m["current_suitability"]["low"], m["wave_condition"]["low"], m["wind_condition"]["low"]))
+            add(risk, "high", A(m["moon_phase_suitability"]["low"], m["water_clarity"]["low"]))
+            add(risk, "medium", O(m["weather_condition"]["medium"], m["salinity_stability"]["medium"], m["sst_suitability"]["medium"]))
+            add(risk, "low", A(m["current_suitability"]["high"], m["wave_condition"]["high"], m["wind_condition"]["high"], m["weather_condition"]["high"]))
+            add(perf, "medium", A(m["depth_condition"]["medium"], m["water_color"]["medium"]))
+            add(risk, "high", m["weather_condition"]["low"])
 
         elif k == "hook_fishing":
             add(perf, "high", A(m["sea_condition"]["high"], m["fish_presence_sign"]["high"], m["bait_availability"]["high"], m["hook_line_condition"]["high"]))
@@ -683,6 +759,7 @@ class ActivityFuzzySystem:
             add(perf, "medium", m["fish_presence_sign"]["medium"])
             add(perf, "high", A(m["market_demand"]["high"], m["fish_presence_sign"]["high"]))
             add(risk, "medium", A(m["fuel_cost"]["medium"], m["fish_presence_sign"]["low"]))
+            add(risk, "medium", O(m["bait_availability"]["low"], m["current_suitability"]["low"]))
 
         else:  # processing
             add(perf, "high", A(m["raw_freshness"]["high"], m["cold_chain_access"]["high"], m["hygiene_condition"]["high"]))
@@ -698,29 +775,31 @@ class ActivityFuzzySystem:
 
         return risk, perf
 
-    def evaluate(self, values):
+    def evaluate(self, values, context=None):
         memberships = {}
         for feature in self.cfg["features"]:
             value = float(values[feature])
-            if value < 0 or value > 100:
+            if not np.isfinite(value) or value < 0 or value > 100:
                 raise ValueError(f"{self.cfg['features'][feature]['label']} harus berada antara 0 dan 100.")
             memberships[feature] = self._degrees(feature, value)
 
         risk_act, perf_act = self._infer(memberships)
+        # Demersal fish are not inferred absent just because surface signs are low.
+        if self.activity_key == 'hook_fishing' and normalize_field_context(self.activity_key, context)['target'] == 'demersal' and perf_act['high'] == 0 and perf_act['medium'] == 0:
+            self._add_activation(perf_act, 'medium', self._and(memberships['sea_condition']['high'], memberships['bait_availability']['high'], memberships['hook_line_condition']['high'], memberships['time_suitability']['high']))
         risk = self._score_from_activations(risk_act)
         performance = self._score_from_activations(perf_act)
 
-        base_result = {
+        if self.activity_key in FIELD_MODULES:
+            return field_decision(self.activity_key, {f: float(values[f]) for f in self.cfg['features']}, risk, performance, context, coverage=bool(sum(risk_act.values()) and sum(perf_act.values())))
+
+        return {
             "risk_score": round(risk, 2),
             "risk_category": category(risk),
             "performance_score": round(performance, 2),
             "performance_category": category(performance),
             "recommendation": self.recommend(values, risk, performance),
         }
-        fuzzy_score = calculate_fuzzy_decision_score(base_result)
-        base_result["fuzzy_score"] = fuzzy_score
-        base_result["fuzzy_category"] = decision_category(fuzzy_score)
-        return base_result
 
     def recommend(self, values, risk, performance):
         if self.activity_key == "seaweed":
@@ -802,32 +881,20 @@ def membership_plot(activity_key, params, selected_feature):
 
 
 def result_plot(cfg, fuzzy_result, ml_probability):
-    labels = [
-        cfg["risk_label"],
-        cfg["performance_label"],
-        "Skor Fuzzy",
-        "Probabilitas Rekomendasi Positif RF",
-        "Skor Hybrid",
-    ]
-    values = [
-        fuzzy_result["risk_score"],
-        fuzzy_result["performance_score"],
-        fuzzy_result.get("fuzzy_score", 50),
-        round(ml_probability * 100, 2),
-        fuzzy_result.get("hybrid_score", 50),
-    ]
+    labels = [cfg["risk_label"], cfg["performance_label"], "Probabilitas Risiko Tinggi ML"]
+    values = [fuzzy_result["risk_score"], fuzzy_result["performance_score"], round(ml_probability * 100, 2)]
     digest = hashlib.md5(json.dumps(values, sort_keys=True).encode("utf-8")).hexdigest()[:12]
     filename = f"result_chart_{digest}.png"
     path = STATIC_DIR / filename
     if path.exists():
         return filename
 
-    fig, ax = plt.subplots(figsize=(8.8, 4.2))
+    fig, ax = plt.subplots(figsize=(7.2, 4.0))
     ax.bar(labels, values)
     ax.set_title("Indikator AI-Based Fuzzy Expert System")
     ax.set_ylabel("Skor / Probabilitas (%)")
     ax.set_ylim(0, 100)
-    ax.tick_params(axis="x", rotation=18)
+    ax.tick_params(axis="x", rotation=15)
     ax.grid(axis="y", alpha=0.3)
     for i, v in enumerate(values):
         ax.text(i, v + 2, str(v), ha="center", fontweight="bold")
@@ -933,33 +1000,20 @@ def index():
                 if selected_feature not in features:
                     selected_feature = features[0]
 
-                result = cache["fuzzy"].evaluate(form_values)
+                result = cache["fuzzy"].evaluate(form_values, {key: request.form.get("ctx_" + key, "unknown") for key in FIELD_CONTEXT.get(activity_key, {})})
+                if activity_key in FIELD_MODULES:
+                    result['recommendation'] += ' Gunakan /field-assessment untuk mengisi konteks lapangan lengkap.' 
 
                 X_new = pd.DataFrame([form_values])[features]
                 ml_pred = int(cache["model"].predict(X_new)[0])
-                ml_prob = positive_probability(cache["model"], X_new)
-                hybrid_score, rf_score, hybrid_weights = calculate_hybrid_score(
-                    activity_key, result["fuzzy_score"], ml_prob
-                )
-                result["rf_score"] = rf_score
-                result["rf_category"] = decision_category(rf_score)
-                result["hybrid_score"] = hybrid_score
-                result["hybrid_category"] = decision_category(hybrid_score)
-                result["hybrid_weight_fuzzy"] = hybrid_weights["fuzzy"]
-                result["hybrid_weight_rf"] = hybrid_weights["rf"]
+                ml_prob = float(cache["model"].predict_proba(X_new)[0][1])
 
                 state, action_suggestion, q_value = suggest_action(cache["q_policy"], activity_key, form_values)
 
                 ml_result = {
-                    "prediction": "direkomendasikan" if ml_pred == 1 else "tidak direkomendasikan",
-                    "target": "positive_reward",
+                    "prediction": "tinggi" if ml_pred == 1 else "tidak tinggi",
                     "probability": round(ml_prob, 3),
                     "probability_percent": round(ml_prob * 100, 2),
-                    "rf_score": rf_score,
-                    "rf_category": decision_category(rf_score),
-                    "hybrid_score": hybrid_score,
-                    "hybrid_category": decision_category(hybrid_score),
-                    "hybrid_formula": f"{hybrid_weights['fuzzy']:.3f} × fuzzy + {hybrid_weights['rf']:.3f} × RF",
                     "accuracy": round(cache["accuracy"], 3),
                 }
 
@@ -969,6 +1023,10 @@ def index():
                     "q_value": q_value,
                 }
 
+                if activity_key in FIELD_MODULES:
+                    # Existing Q policy uses row-level rewards, not observed action outcomes.
+                    # It must not contradict the FES decision or be presented as validated.
+                    rl_result = None
                 charts["membership"] = membership_plot(activity_key, cache["params"], selected_feature)
                 charts["importance"] = feature_importance_plot(activity_key, cache["importance"])
                 charts["result"] = result_plot(cfg, result, ml_prob)
@@ -1218,7 +1276,7 @@ def ice_ice_page():
             form_values = {}
             for key in ICE_ICE_INPUTS:
                 value = float(request.form.get(key, 5))
-                if value < 0 or value > 10:
+                if not np.isfinite(value) or value < 0 or value > 10:
                     raise ValueError(f"{ICE_ICE_INPUTS[key]['label']} harus berada antara 0 dan 10.")
                 form_values[key] = value
             symptom_days = int(request.form.get("symptom_days", 1))
@@ -1400,10 +1458,8 @@ def evaluate_net_nature(values, net_type):
         score = numerator / denominator if denominator else 50.0
 
     # Safety override: strong waves/wind should reduce final suitability.
-    if values["gelombang_angin"] >= 8:
-        score = min(score, 45.0)
-    if values["arus"] >= 8.5:
-        score = min(score, 50.0)
+    if values["gelombang_angin"] >= 7 or values["arus"] >= 8.5:
+        score = min(score, 34.0)
 
     if score < 35:
         status = "Tidak cocok / sebaiknya tunda"
@@ -1436,6 +1492,8 @@ def evaluate_net_nature(values, net_type):
 
 def net_nature_recommendations(score, values, net_type):
     actions = []
+    if values['gelombang_angin'] >= 7 or values['arus'] >= 8.5:
+        return ['Tunda operasi jaring; jika di laut, hentikan penangkapan secara aman dan prioritaskan keselamatan. Jangan tebar jaring hanya karena ikan tersedia.', 'Evaluasi kembali kondisi rute, arus, gelombang dan kemampuan armada sebelum operasi.']
     if score < 35:
         actions.append("Sebaiknya tunda operasi jaring sampai arus, gelombang, dan angin lebih aman.")
         actions.append("Prioritaskan keselamatan perahu dan alat; jangan memaksakan trip saat jaring sulit dikontrol.")
@@ -1466,6 +1524,8 @@ def net_nature_recommendations(score, values, net_type):
         actions.append("Untuk jaring insang: kondisi terbaik biasanya arus sedang, air agak keruh, dan waktu malam/pagi/sore.")
     elif net_type == "purse_seine":
         actions.append("Untuk jaring lingkar: operasi paling sesuai saat gerombolan ikan terlihat jelas dan laut cukup tenang.")
+        if values["fase_bulan"] <= 3:
+            actions.append("Bulan terang dapat mengurangi hasil; verifikasi informasi rumpon dan perkiraan pendapatan. Bukan alasan otomatis membatalkan trip.")
     elif net_type == "bottom_net":
         actions.append("Untuk jaring dasar: hindari karang tajam atau dasar banyak penghalang agar jaring tidak robek/tersangkut.")
     return actions
@@ -1501,7 +1561,7 @@ def net_nature_page():
             form_values = {}
             for key in NET_NATURE_INPUTS:
                 value = float(request.form.get(key, 5))
-                if value < 0 or value > 10:
+                if not np.isfinite(value) or value < 0 or value > 10:
                     raise ValueError(f"{NET_NATURE_INPUTS[key]['label']} harus berada antara 0 dan 10.")
                 form_values[key] = value
             net_type = request.form.get("net_type", "gillnet")
@@ -1619,10 +1679,8 @@ def evaluate_liftnet_nature(values):
         score = sum(s * output_center[label] for s, label, _ in rules) / denominator if denominator else 50.0
 
     # Safety overrides.
-    if values["cuaca"] <= 2 or values["gelombang"] <= 2:
-        score = min(score, 35.0)
-    if values["arus"] <= 2 or values["angin"] <= 2:
-        score = min(score, 45.0)
+    if min(values['cuaca'], values['gelombang'], values['arus'], values['angin']) <= 3:
+        score = min(score, 34.0)
 
     if score < 35:
         status = "Tidak layak / tunda operasi"
@@ -1654,6 +1712,8 @@ def evaluate_liftnet_nature(values):
 
 def liftnet_nature_recommendations(score, values):
     actions = []
+    if min(values['cuaca'], values['gelombang'], values['arus'], values['angin']) <= 3:
+        return ['Tunda operasi bagan apung; bila sedang beroperasi, prioritaskan keselamatan awak dan hentikan kegiatan secara aman.', 'Periksa cuaca, arus, stabilitas bagan dan perlengkapan sebelum operasi kembali.']
     if score < 35:
         actions.append("Tunda operasi bagan apung. Utamakan keselamatan karena kondisi laut/cuaca tidak mendukung.")
         actions.append("Operasi dengan lampu kurang efektif bila arus kuat, gelombang tinggi, angin kuat, atau hujan/petir.")
@@ -1709,7 +1769,7 @@ def liftnet_nature_page():
             form_values = {}
             for key in LIFTNET_NATURE_INPUTS:
                 value = float(request.form.get(key, 5))
-                if value < 0 or value > 10:
+                if not np.isfinite(value) or value < 0 or value > 10:
                     raise ValueError(f"{LIFTNET_NATURE_INPUTS[key]['label']} harus berada antara 0 dan 10.")
                 form_values[key] = value
             result = evaluate_liftnet_nature(form_values)
@@ -1782,7 +1842,8 @@ def evaluate_hook_nature(values, hook_type, fish_target):
     add(m["pasang_surut"]["baik"], "tinggi", "IF menjelang pasang/surut atau arus mulai jalan THEN makanan bergerak dan ikan predator lebih aktif.")
     add(m["suhu_permukaan"]["baik"], "tinggi", "IF suhu stabil THEN ikan lebih mungkin tetap berada di lokasi/kolom air target.")
     add(m["struktur_perairan"]["baik"], "tinggi", "IF ada karang, tubir, rumpon, muara, atau pertemuan arus THEN peluang ikan berkumpul meningkat.")
-    add(m["tanda_ikan"]["baik"], "tinggi", "IF burung menyambar, ikan kecil melompat, perbedaan warna air, buih, atau rumpon aktif THEN lokasi potensial.")
+    if hook_type != 'bottom' and fish_target != 'demersal':
+        add(m["tanda_ikan"]["baik"], "tinggi", "IF burung menyambar, ikan kecil melompat, perbedaan warna air, buih, atau rumpon aktif THEN lokasi potensial.")
     add(m["umpan"]["baik"], "tinggi", "IF umpan sesuai ikan target THEN peluang sambaran meningkat.")
     add(m["alat"]["baik"], "tinggi", "IF alat pancing sesuai teknik dan target THEN operasi lebih efektif.")
     add(m["waktu"]["baik"], "tinggi", "IF pagi buta, sore, malam, atau arus mulai jalan THEN waktu memancing lebih produktif.")
@@ -1809,13 +1870,13 @@ def evaluate_hook_nature(values, hook_type, fish_target):
         score = sum(s * output_center[label] for s, label, _ in rules) / denominator if denominator else 50.0
 
     # Safety overrides.
-    if values["gelombang"] <= 2 or values["angin"] <= 2:
-        score = min(score, 40.0)
+    if values['gelombang'] <= 3 or values['angin'] <= 3:
+        score = min(score, 34.0)
     if values["arus"] <= 2 and hook_type in {"bottom", "general"}:
         score = min(score, 50.0)
 
     if score < 35:
-        status = "Tidak layak / tunda atau pindah lokasi"
+        status = "Tidak layak / tunda demi keselamatan" if values["gelombang"] <= 3 or values["angin"] <= 3 else "Tidak layak / tunda atau evaluasi lokasi"
         category = "rendah"
     elif score < 60:
         status = "Kurang ideal / perlu hati-hati"
@@ -1846,6 +1907,8 @@ def evaluate_hook_nature(values, hook_type, fish_target):
 
 def hook_nature_recommendations(score, values, hook_type, fish_target):
     actions = []
+    if values['gelombang'] <= 3 or values['angin'] <= 3:
+        return ['Tunda memancing; jika sedang di laut, hentikan operasi secara aman dan prioritaskan kembali atau berlindung sesuai kondisi.', 'Jangan pindah ke lokasi lain sebelum menilai keselamatan rute, cuaca, kemampuan perahu dan BBM.']
     if score < 35:
         actions.append("Tunda memancing atau pindah lokasi. Kondisi laut, tanda ikan, alat, umpan, atau waktu belum mendukung.")
         actions.append("Utamakan keselamatan bila gelombang tinggi, angin kencang, petir/hujan ekstrem, atau banyak sampah terapung.")
@@ -1867,10 +1930,11 @@ def hook_nature_recommendations(score, values, hook_type, fish_target):
         actions.append("Arus tidak ideal: umpan bisa tidak stabil, sulit mencapai target, atau ikan kurang aktif.")
     if values.get("kejernihan_air", 5) <= 3:
         actions.append("Air sangat keruh setelah hujan besar: predator visual lebih sulit melihat umpan; cari perairan lebih stabil.")
-    if values.get("tanda_ikan", 5) >= 7:
+    if values.get("tanda_ikan", 5) >= 7 and hook_type != "bottom" and fish_target != "demersal":
         actions.append("Tanda ikan kuat: perhatikan burung menyambar, ikan kecil melompat, riak, buih, atau batas warna air.")
 
     if hook_type == "bottom" or fish_target == "demersal":
+        actions.append("Tidak adanya tanda ikan di permukaan bukan bukti ikan dasar tidak ada; gunakan pengetahuan lokasi dasar dan riwayat hasil.")
         actions.append("Untuk pancing dasar: targetkan karang, pasir-karang, tubir, kapal karam, atau rumpon dasar; jaga umpan dekat dasar tetapi hindari terlalu masuk karang.")
     elif hook_type == "handline_pelagic" or fish_target == "large_pelagic":
         actions.append("Untuk pancing ulur pelagis: targetkan rumpon, drop-off, pertemuan arus, area burung makan, dan sesuaikan kedalaman umpan.")
@@ -1912,7 +1976,7 @@ def hook_nature_page():
             form_values = {}
             for key in HOOK_NATURE_INPUTS:
                 value = float(request.form.get(key, 5))
-                if value < 0 or value > 10:
+                if not np.isfinite(value) or value < 0 or value > 10:
                     raise ValueError(f"{HOOK_NATURE_INPUTS[key]['label']} harus berada antara 0 dan 10.")
                 form_values[key] = value
             hook_type = request.form.get("hook_type", "general")
@@ -1938,6 +2002,67 @@ def hook_nature_page():
         error=error,
         chart=chart,
     )
+
+
+# ============================================================
+# 11. FIELD ASSESSMENT PAGE (standalone, no new external template)
+# ============================================================
+FIELD_PAGE = '''<!doctype html>
+<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SIPERI | Evaluasi Konteks Lapangan</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f7;color:#152e3a;font:16px/1.55 system-ui,sans-serif}main{max-width:980px;margin:auto;padding:24px}h1{font-size:clamp(24px,4vw,36px);margin:10px 0}h2{font-size:20px;margin-top:0}a{color:#075b73}section,form.panel{background:white;border:1px solid #d1dee3;border-radius:12px;padding:22px;margin:18px 0}label{display:block;font-weight:600}small{display:block;color:#4b626d;font-weight:400;margin:4px 0 8px}input,select,button{font:inherit}input,select{width:100%;padding:10px;border:1px solid #9cb1bb;border-radius:6px;background:white;color:#152e3a}button{padding:11px 16px;background:#075b73;color:white;border:0;border-radius:7px;cursor:pointer;margin-top:12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:16px}.score{background:#eef4f5;border-radius:8px;padding:14px}.score strong{font-size:27px;display:block}.notice{border-left:4px solid #ad7621;padding:10px 14px;background:#fff7e8}.rule{padding:9px 0;border-bottom:1px solid #d1dee3}footer{font-size:14px;color:#4b626d}button:focus,a:focus,input:focus,select:focus{outline:3px solid #81b4c6;outline-offset:2px}
+</style></head><body><main>
+<a href="/">← SIPERI utama</a><h1>Evaluasi FES berbasis konteks lapangan</h1>
+<p>Versi {{ version }} · Penyempurnaan aturan berdasarkan wawancara pelaku usaha. Gunakan kondisi yang diketahui sebelum keputusan. Skor adalah indeks ordinal, bukan probabilitas atau izin keselamatan.</p>
+<form class="panel" method="get" action="/field-assessment"><label for="module">Modul</label><select id="module" name="activity_key">{% for key, cfg in modules.items() %}<option value="{{ key }}" {% if key==activity %}selected{% endif %}>{{ cfg.name }}</option>{% endfor %}</select><button type="submit">Pilih modul</button></form>
+{% if error %}<section class="notice" role="alert">{{ error }}</section>{% endif %}
+<form method="post" action="/field-assessment"><input type="hidden" name="activity_key" value="{{ activity }}">
+<section><h2>1. Indikator FES awal (0–100)</h2><p>Masukkan skor berdasarkan pengamatan. Jika belum diketahui, jangan menebak nilai; lengkapi informasi terlebih dahulu. Nilai tidak otomatis diisi 50.</p><div class="grid">{% for key, f in features.items() %}<div><label for="f_{{ key }}">{{ f.label }}</label><small>{{ f.help }}</small><input id="f_{{ key }}" name="{{ key }}" type="number" min="0" max="100" step="any" required value="{{ values.get(key, '') }}"></div>{% endfor %}</div></section>
+<section><h2>2. Konteks keputusan di lapangan</h2><p>Pilih belum diketahui bila belum diperiksa. Variabel ini tidak digunakan untuk pelatihan Random Forest.</p><div class="grid">{% for key, spec in fields.items() %}<div><label for="c_{{ key }}">{{ spec[0] }}</label><select id="c_{{ key }}" name="ctx_{{ key }}">{% for val, label in spec[1].items() %}<option value="{{ val }}" {% if context.get(key,'unknown')==val %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>{% endfor %}</div><button type="submit">Evaluasi FES</button></section></form>
+{% if result %}<section aria-live="polite"><h2>3. Hasil evaluasi</h2><div class="grid"><div class="score">Risiko gabungan <strong>{{ result.risk_score }} / 100</strong>{{ result.risk_category }}<small>Fuzzy dasar: {{ result.base_risk_score }}</small></div><div class="score">Kelayakan rencana saat ini <strong>{{ result.performance_score }} / 100</strong>{{ result.performance_category }}<small>Fuzzy dasar: {{ result.base_performance_score }}</small></div></div><h3>Rekomendasi</h3><p>{{ result.recommendation }}</p><h3>Aturan konteks aktif</h3>{% for rule in result.field_rules %}<div class="rule"><strong>{{ rule.id }} · {{ rule.dimension }}</strong><br>{{ rule.message }}</div>{% else %}<p>Tidak ada aturan tambahan yang aktif.</p>{% endfor %}<p class="notice">Hasil berbasis skor dan keterangan pengguna; tidak menggantikan prakiraan resmi, pemeriksaan armada atau penilaian keselamatan setempat. Ambang keputusan masih bersifat usulan pakar dan perlu validasi independen.</p></section>{% endif %}
+<footer>Penilaian ini hanya menampilkan FES; model Random Forest dan data pelatihan tetap terpisah. Rekomendasi Q-learning tidak digunakan pada halaman ini.</footer>
+</main></body></html>'''
+
+
+@app.route('/field-assessment', methods=['GET', 'POST'])
+def field_assessment_page():
+    activity = request.values.get('activity_key', 'seaweed')
+    if activity not in FIELD_MODULES:
+        activity = 'seaweed'
+    features = ACTIVITIES[activity]['features']
+    fields = FIELD_CONTEXT[activity]
+    values = {}
+    context = {}
+    result = None
+    error = None
+    if request.method == 'POST':
+        values = {key: request.form.get(key, '') for key in features}
+        context = {key: request.form.get('ctx_' + key, 'unknown') for key in fields}
+        try:
+            scores = {key: float(val) for key, val in values.items()}
+            result = AI_CACHE[activity]['fuzzy'].evaluate(scores, context)
+        except (ValueError, KeyError, TypeError) as exc:
+            error = 'Periksa kelengkapan dan rentang input: ' + str(exc)
+    return render_template_string(FIELD_PAGE, version=FES_VERSION,
+        modules={key: cfg for key, cfg in ACTIVITIES.items() if key in FIELD_MODULES},
+        activity=activity, features=features, fields=fields, values=values,
+        context=context, result=result, error=error)
+
+
+@app.after_request
+def add_field_assessment_link(response):
+    # Keep existing index.html untouched. Add a constant navigation link only to
+    # HTML responses from the existing main page, when a body tag is present.
+    if request.path == '/' and response.status_code == 200 and response.mimetype == 'text/html' and not response.direct_passthrough:
+        import re
+        banner = ('<div style="padding:12px 16px;background:#e6f2f4;color:#123743;text-align:center;font:16px system-ui,sans-serif">'
+                  '<a style="color:#075b73;font-weight:600" href="/field-assessment">Evaluasi FES dengan konteks lapangan (pembaruan)</a></div>')
+        html = response.get_data(as_text=True)
+        updated = re.sub(r'(<body\b[^>]*>)', lambda match: match.group(1) + banner, html, count=1, flags=re.I)
+        if updated != html:
+            response.set_data(updated)
+    return response
 
 
 if __name__ == "__main__":
