@@ -81,6 +81,10 @@ fuzz = SimpleFuzz()
 
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.pipeline import Pipeline
+from html import escape
 
 from flask import Flask, render_template, render_template_string, request
 
@@ -183,184 +187,121 @@ ACTIVITIES = {
 # 2. DATA GENERATION FOR ACTIVITY-SPECIFIC AI LAYERS
 # ============================================================
 
-def _valid_sample_file(path: Path, features):
-    if not path.exists():
-        return False
-    try:
-        df = pd.read_csv(path)
-        required = set(features) | {"outcome_high_risk", "outcome_good_performance", "reward"}
-        return required.issubset(df.columns)
-    except Exception:
-        return False
+# Fixed semantic anchors are used only when empirical quartiles are not usable.
+# They describe the existing 0–100 input scale, not measured field thresholds.
+SEMANTIC_ANCHORS = (25.0, 50.0, 75.0)
 
 
 def ensure_activity_sample_data(activity_key):
-    """
-    Creates separate sample data for each activity.
-    Later, replace these files with real activity-specific field data.
-    Existing data with an incompatible schema is never overwritten.
-    Missing files still generate demonstration data (legacy behaviour).
-    """
+    """Read survey files without rewriting, fabricating or rescaling observations."""
     path = DATA_DIR / f"{activity_key}_sample_data.csv"
-    cfg = ACTIVITIES[activity_key]
-    features = list(cfg["features"].keys())
-
-    if _valid_sample_file(path, features):
-        return pd.read_csv(path)
-
-    if path.exists():
-        raise ValueError(f"CSV tidak valid: {path}. Perbaiki skema; file asli tidak ditimpa.")
-    print(f"PERINGATAN: {path.name} tidak tersedia; membuat data simulasi, bukan data survei.")
-
-    seed_map = {
-        "seaweed": 101,
-        "net_fishing": 202,
-        "floating_liftnet": 303,
-        "hook_fishing": 404,
-        "processing": 505,
-    }
-    np.random.seed(seed_map[activity_key])
-    n = 220
-    df = pd.DataFrame({feature: np.random.randint(10, 100, size=n) for feature in features})
-
-    if activity_key == "seaweed":
-        risk_score = (
-            0.35 * df["disease_risk"]
-            + 0.30 * df["weather_risk"]
-            + 0.20 * (100 - df["water_condition"])
-            + 0.15 * (100 - df["drying_condition"])
-        )
-        performance_score = (
-            0.25 * df["seed_quality"]
-            + 0.25 * df["water_condition"]
-            + 0.20 * df["drying_condition"]
-            + 0.15 * df["market_price"]
-            + 0.15 * df["labor_availability"]
-        )
-
-    elif activity_key == "net_fishing":
-        risk_score = (
-            0.35 * (100 - df["sea_condition"])
-            + 0.25 * df["fuel_cost"]
-            + 0.15 * (100 - df["net_condition"])
-            + 0.15 * (100 - df["ice_availability"])
-            + 0.10 * (100 - df["crew_availability"])
-        )
-        performance_score = (
-            0.30 * df["fishing_ground_potential"]
-            + 0.20 * df["sea_condition"]
-            + 0.20 * df["net_condition"]
-            + 0.15 * df["market_demand"]
-            + 0.15 * (100 - df["fuel_cost"])
-        )
-
-    elif activity_key == "floating_liftnet":
-        risk_score = (
-            0.15 * (100 - df["current_suitability"])
-            + 0.10 * (100 - df["wave_condition"])
-            + 0.10 * (100 - df["wind_condition"])
-            + 0.10 * (100 - df["water_clarity"])
-            + 0.10 * (100 - df["moon_phase_suitability"])
-            + 0.10 * (100 - df["weather_condition"])
-            + 0.10 * (100 - df["salinity_stability"])
-            + 0.10 * (100 - df["depth_condition"])
-            + 0.15 * (100 - df["sst_suitability"])
-        )
-        performance_score = (
-            0.15 * df["current_suitability"]
-            + 0.10 * df["wave_condition"]
-            + 0.10 * df["wind_condition"]
-            + 0.10 * df["water_clarity"]
-            + 0.10 * df["water_color"]
-            + 0.15 * df["moon_phase_suitability"]
-            + 0.10 * df["sst_suitability"]
-            + 0.08 * df["depth_condition"]
-            + 0.05 * df["salinity_stability"]
-            + 0.07 * df["weather_condition"]
-        )
-
-    elif activity_key == "hook_fishing":
-        risk_score = (
-            0.25 * (100 - df["sea_condition"])
-            + 0.15 * (100 - df["current_suitability"])
-            + 0.15 * (100 - df["hook_line_condition"])
-            + 0.15 * df["fuel_cost"]
-            + 0.15 * (100 - df["bait_availability"])
-            + 0.15 * (100 - df["time_suitability"])
-        )
-        performance_score = (
-            0.20 * df["fish_presence_sign"]
-            + 0.15 * df["bait_availability"]
-            + 0.15 * df["hook_line_condition"]
-            + 0.15 * df["time_suitability"]
-            + 0.15 * df["sea_condition"]
-            + 0.10 * df["current_suitability"]
-            + 0.10 * df["market_demand"]
-        )
-
-    else:  # processing
-        risk_score = (
-            0.30 * (100 - df["raw_freshness"])
-            + 0.25 * (100 - df["cold_chain_access"])
-            + 0.20 * df["handling_delay"]
-            + 0.15 * df["transport_distance"]
-            + 0.10 * (100 - df["hygiene_condition"])
-        )
-        performance_score = (
-            0.25 * df["raw_freshness"]
-            + 0.20 * df["cold_chain_access"]
-            + 0.20 * df["hygiene_condition"]
-            + 0.15 * df["sorting_quality"]
-            + 0.10 * df["packaging_condition"]
-            + 0.10 * (100 - df["handling_delay"])
-        )
-
-    df["outcome_high_risk"] = (risk_score >= 65).astype(int)
-    df["outcome_good_performance"] = (performance_score >= 65).astype(int)
-    df["reward"] = np.where(df["outcome_high_risk"] == 1, -1, 1)
-    df.to_csv(path, index=False)
+    features = list(ACTIVITIES[activity_key]["features"])
+    required = set(features) | {"outcome_high_risk", "outcome_good_performance", "reward"}
+    if not path.exists():
+        raise FileNotFoundError(f"Data tidak tersedia: {path.name}; tidak membuat data sintetis otomatis.")
+    # The exported survey sheets may start with a one-cell title line.
+    import csv
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        first = next(csv.reader(handle), [])
+    skip = int(len(first) == 1 and first[0].strip() == f"{activity_key}_sample_data")
+    df = pd.read_csv(path, skiprows=skip, encoding="utf-8-sig")
+    df.columns = df.columns.str.strip()
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"{path.name}: kolom wajib tidak ada: {sorted(missing)}. File asli tidak ditimpa.")
+    if df.empty:
+        raise ValueError(f"{path.name}: tidak ada observasi.")
+    audit = []
+    if skip:
+        audit.append("Baris judul tambahan dilewati saat membaca CSV.")
+    excluded = {}
+    raw_fuel_cost = pd.to_numeric(df["fuel_cost"].astype("string").str.replace(",", "", regex=False), errors="coerce") if "fuel_cost" in df else pd.Series(dtype=float)
+    # Keep source values in the original CSV. Mark incompatible training columns
+    # as unavailable in memory, not as invented neutral observations.
+    for f in features:
+        raw = df[f]
+        # Commas in these audited exports are thousands separators, not scores.
+        numeric = pd.to_numeric(raw.astype('string').str.replace(',', '', regex=False), errors='coerce').astype(float)
+        reason = None
+        if (raw.notna() & numeric.isna()).any() or (numeric.notna() & ~np.isfinite(numeric)).any():
+            reason = "format numerik tidak kompatibel"
+        elif ((numeric < 0) | (numeric > 100)).any():
+            reason = "satuan/nilai mentah di luar skor 0–100"
+        elif not numeric.notna().any():
+            reason = "seluruh observasi kosong"
+        # In this specific audited net-fishing export crew counts 1–23 are
+        # paired with a raw rupiah fuel cost. No required complement is known.
+        elif (activity_key == 'net_fishing' and f == 'crew_availability'
+              and numeric.notna().any() and numeric.between(1, 23).sum() == numeric.notna().sum()
+              and raw_fuel_cost.gt(100).any()):
+            reason = "jumlah ABK, bukan skor kecukupan ABK"
+        if reason:
+            excluded[f] = reason
+            df[f] = np.nan
+        else:
+            df[f] = numeric
+            if numeric.isna().any():
+                audit.append(f"{f}: {int(numeric.isna().sum())} nilai kosong; RF menggunakan median data latih.")
+    for f, reason in excluded.items():
+        audit.append(f"{f}: dikeluarkan dari RF ({reason}); FES memakai skala semantik dan input pengguna.")
+    for label in ('outcome_high_risk', 'outcome_good_performance', 'reward'):
+        raw = df[label]
+        numeric = pd.to_numeric(raw, errors='coerce')
+        valid = (-1, 1) if label == 'reward' else (0, 1)
+        if (raw.notna() & ~numeric.isin(valid)).any():
+            raise ValueError(f"{path.name}: label {label} tidak valid; tidak mengganti label asli.")
+        df[label] = numeric
+    audit.append(f"{len(df)} baris sumber; {int(df['outcome_high_risk'].notna().sum())} berlabel risiko.")
+    if df['outcome_good_performance'].isna().any():
+        audit.append(f"{int(df['outcome_good_performance'].isna().sum())} label kinerja kosong tetap tidak diisi (RF hanya memodelkan risiko).")
+    df.attrs['data_audit'] = audit
+    df.attrs['excluded_features'] = excluded
+    print(f"[DATA] {activity_key}: " + ' | '.join(audit), flush=True)
     return df
 
 
 def build_adaptive_params(df, activity_key):
     params = {}
     for feature in ACTIVITIES[activity_key]["features"]:
-        q25 = float(df[feature].quantile(0.25))
-        q50 = float(df[feature].quantile(0.50))
-        q75 = float(df[feature].quantile(0.75))
+        observed = df[feature].dropna()
+        q = tuple(float(observed.quantile(p)) for p in (0.25, 0.50, 0.75)) if len(observed) else (float('nan'),)*3
+        # Repeated/tightly spaced quartiles create degenerate triangles and
+        # turn absolute 0–100 quality scores into misleading relative ranks.
+        # The 10-point minimum is a provisional numerical stability convention.
+        fallback = not all(np.isfinite(q)) or q[1]-q[0] < 10 or q[2]-q[1] < 10
+        q25, q50, q75 = SEMANTIC_ANCHORS if fallback else q
         params[feature] = {
             "low": [0, 0, round(q25, 2), round(q50, 2)],
             "medium": [round(q25, 2), round(q50, 2), round(q75, 2)],
             "high": [round(q50, 2), round(q75, 2), 100, 100],
-            "q25": round(q25, 2),
-            "q50": round(q50, 2),
-            "q75": round(q75, 2),
+            "q25": round(q25, 2), "q50": round(q50, 2), "q75": round(q75, 2),
+            "source": "semantic_fallback" if fallback else "empirical_quartiles",
         }
     return params
 
 
 def train_activity_ml_model(df, activity_key):
-    features = list(ACTIVITIES[activity_key]["features"].keys())
-    X = df[features]
-    y = df["outcome_high_risk"]
-
-    if len(set(y)) < 2:
-        y = (df[features].mean(axis=1) >= 60).astype(int)
-
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.25, random_state=42, stratify=y
-    )
-
-    model = RandomForestClassifier(n_estimators=80, max_depth=6, random_state=42, n_jobs=-1)
+    features = [f for f in ACTIVITIES[activity_key]["features"] if df[f].notna().any()]
+    labeled = df.loc[df['outcome_high_risk'].notna()]
+    y = labeled['outcome_high_risk'].astype(int)
+    if not features or len(y) < 8 or y.nunique() != 2 or y.value_counts().min() < 2:
+        raise ValueError(f"{activity_key}: data berlabel tidak cukup untuk RF; label tidak dibuat ulang.")
+    X = labeled[features]
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.25, random_state=42, stratify=y)
+    # Exclude any column entirely missing in training alone. Imputation is fit
+    # only on the training partition, not on the held-out test partition.
+    features = [f for f in features if X_train[f].notna().any()]
+    if not features:
+        raise ValueError(f"{activity_key}: tidak ada prediktor yang tersedia pada data latih.")
+    prep = ColumnTransformer([('scores', SimpleImputer(strategy='median'), features)], remainder='drop')
+    model = Pipeline([('prep', prep), ('rf', RandomForestClassifier(n_estimators=80, max_depth=6, random_state=42, n_jobs=-1))])
     model.fit(X_train, y_train)
     accuracy = float(model.score(X_test, y_test))
-
     importance = pd.DataFrame({
         "feature": features,
         "label": [ACTIVITIES[activity_key]["features"][f]["label"] for f in features],
-        "importance": model.feature_importances_,
+        "importance": model.named_steps['rf'].feature_importances_,
     }).sort_values("importance", ascending=False)
-
     return model, accuracy, importance
 
 
@@ -468,7 +409,7 @@ def category(score):
 # Context inputs are deliberately separate from ACTIVITIES['features']:
 # they are not Random Forest predictors and do not change the CSV schema.
 # ============================================================
-FES_VERSION = '2026.12-field-v1'
+FES_VERSION = '2026.12-field-v1.1'
 FIELD_MODULES = {'seaweed', 'net_fishing', 'floating_liftnet', 'hook_fishing'}
 # Provisional semantic thresholds on the original ordinal 0–100 scales.
 # They are NOT measured wave heights, certified vessel limits or fitted cutoffs.
@@ -868,7 +809,7 @@ def membership_plot(activity_key, params, selected_feature):
     ax.plot(x, low, label="Rendah/Buruk")
     ax.plot(x, med, label="Sedang")
     ax.plot(x, high, label="Tinggi/Baik")
-    ax.set_title(f"Adaptive Membership: {label}")
+    ax.set_title(f"{'Semantic' if p.get('source') == 'semantic_fallback' else 'Adaptive'} Membership: {label}")
     ax.set_xlabel("Skor 0–100")
     ax.set_ylabel("Derajat Keanggotaan")
     ax.set_ylim(0, 1.05)
@@ -931,9 +872,10 @@ for key in ACTIVITIES:
     df = ensure_activity_sample_data(key)
     params = build_adaptive_params(df, key)
     model, acc, imp = train_activity_ml_model(df, key)
-    q = build_q_policy(df, key)
+    q = {} if key in FIELD_MODULES else build_q_policy(df.dropna(subset=["reward"]), key)
     AI_CACHE[key] = {
         "data": df,
+        "data_audit": df.attrs.get("data_audit", []),
         "params": params,
         "model": model,
         "accuracy": acc,
@@ -2016,6 +1958,7 @@ FIELD_PAGE = '''<!doctype html>
 <a href="/">← SIPERI utama</a><h1>Evaluasi FES berbasis konteks lapangan</h1>
 <p>Versi {{ version }} · Penyempurnaan aturan berdasarkan wawancara pelaku usaha. Gunakan kondisi yang diketahui sebelum keputusan. Skor adalah indeks ordinal, bukan probabilitas atau izin keselamatan.</p>
 <form class="panel" method="get" action="/field-assessment"><label for="module">Modul</label><select id="module" name="activity_key">{% for key, cfg in modules.items() %}<option value="{{ key }}" {% if key==activity %}selected{% endif %}>{{ cfg.name }}</option>{% endfor %}</select><button type="submit">Pilih modul</button></form>
+{% if audit %}<section class="notice"><strong>Catatan kualitas data pelatihan</strong><ul>{% for item in audit %}<li>{{ item }}</li>{% endfor %}</ul>Skala semantik digunakan jika kuartil tidak memadai; hasil RF bukan bukti validasi independen.</section>{% endif %}
 {% if error %}<section class="notice" role="alert">{{ error }}</section>{% endif %}
 <form method="post" action="/field-assessment"><input type="hidden" name="activity_key" value="{{ activity }}">
 <section><h2>1. Indikator FES awal (0–100)</h2><p>Masukkan skor berdasarkan pengamatan. Jika belum diketahui, jangan menebak nilai; lengkapi informasi terlebih dahulu. Nilai tidak otomatis diisi 50.</p><div class="grid">{% for key, f in features.items() %}<div><label for="f_{{ key }}">{{ f.label }}</label><small>{{ f.help }}</small><input id="f_{{ key }}" name="{{ key }}" type="number" min="0" max="100" step="any" required value="{{ values.get(key, '') }}"></div>{% endfor %}</div></section>
@@ -2047,7 +1990,7 @@ def field_assessment_page():
     return render_template_string(FIELD_PAGE, version=FES_VERSION,
         modules={key: cfg for key, cfg in ACTIVITIES.items() if key in FIELD_MODULES},
         activity=activity, features=features, fields=fields, values=values,
-        context=context, result=result, error=error)
+        context=context, result=result, error=error, audit=AI_CACHE[activity]["data_audit"] + ["Skala semantik untuk: " + ", ".join(ACTIVITIES[activity]["features"][f]["label"] for f,p in AI_CACHE[activity]["params"].items() if p.get("source") == "semantic_fallback")])
 
 
 @app.after_request
@@ -2058,6 +2001,18 @@ def add_field_assessment_link(response):
         import re
         banner = ('<div style="padding:12px 16px;background:#e6f2f4;color:#123743;text-align:center;font:16px system-ui,sans-serif">'
                   '<a style="color:#075b73;font-weight:600" href="/field-assessment">Evaluasi FES dengan konteks lapangan (pembaruan)</a></div>')
+        key = request.form.get('activity_key', 'seaweed')
+        if key not in AI_CACHE:
+            key = 'seaweed'
+        cache = AI_CACHE[key]
+        semantic = [ACTIVITIES[key]['features'][f]['label'] for f, p in cache['params'].items() if p.get('source') == 'semantic_fallback']
+        notes = list(cache['data_audit'])
+        if semantic:
+            notes.append('Fungsi keanggotaan semantik (bukan kuartil empiris): ' + ', '.join(semantic))
+        notes.append('Akurasi RF adalah hasil hold-out internal, bukan validasi lapangan independen.')
+        if key == 'processing':
+            notes.append('Asal data pengolahan belum diverifikasi; jangan mengklaim sebagai survei empiris.')
+        banner += '<details style="padding:12px 16px;background:#fff7e8;color:#51390e"><summary>Catatan kualitas data dan batasan model</summary><ul>' + ''.join('<li>' + escape(n) + '</li>' for n in notes) + '</ul></details>'
         html = response.get_data(as_text=True)
         updated = re.sub(r'(<body\b[^>]*>)', lambda match: match.group(1) + banner, html, count=1, flags=re.I)
         if updated != html:
