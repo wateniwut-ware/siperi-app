@@ -84,9 +84,8 @@ from sklearn.model_selection import train_test_split
 from sklearn.compose import ColumnTransformer
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
-from html import escape
 
-from flask import Flask, render_template, render_template_string, request
+from flask import Flask, render_template, request, redirect, url_for
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -409,7 +408,7 @@ def category(score):
 # Context inputs are deliberately separate from ACTIVITIES['features']:
 # they are not Random Forest predictors and do not change the CSV schema.
 # ============================================================
-FES_VERSION = '2026.12-field-v1.1'
+FES_VERSION = '2026.12-field-v1.2-integrated'
 FIELD_MODULES = {'seaweed', 'net_fishing', 'floating_liftnet', 'hook_fishing'}
 # Provisional semantic thresholds on the original ordinal 0–100 scales.
 # They are NOT measured wave heights, certified vessel limits or fitted cutoffs.
@@ -824,7 +823,7 @@ def membership_plot(activity_key, params, selected_feature):
 def result_plot(cfg, fuzzy_result, ml_probability):
     labels = [cfg["risk_label"], cfg["performance_label"], "Probabilitas Risiko Tinggi ML"]
     values = [fuzzy_result["risk_score"], fuzzy_result["performance_score"], round(ml_probability * 100, 2)]
-    digest = hashlib.md5(json.dumps(values, sort_keys=True).encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.md5(json.dumps([labels, values], sort_keys=True).encode("utf-8")).hexdigest()[:12]
     filename = f"result_chart_{digest}.png"
     path = STATIC_DIR / filename
     if path.exists():
@@ -899,97 +898,81 @@ def health():
 
 @app.route("/", methods=["GET", "POST"])
 def index():
-    activity_key = request.form.get("activity_key", "seaweed")
+    activity_key = request.values.get("activity_key", "seaweed")
     if activity_key not in ACTIVITIES:
         activity_key = "seaweed"
-
     cfg = ACTIVITIES[activity_key]
     cache = AI_CACHE[activity_key]
-    features = list(cfg["features"].keys())
-
-    form_values = {f: 50 for f in features}
-    selected_feature = request.form.get("selected_feature", features[0])
-    if selected_feature not in features:
-        selected_feature = features[0]
-
-    result = None
-    ml_result = None
-    rl_result = None
-    error = None
+    features = list(cfg["features"])
+    field_specs = FIELD_CONTEXT.get(activity_key, {})
+    form_values = {f: "" for f in features}
+    context = {key: "unknown" for key in field_specs}
+    selected_feature = features[0]
+    result = ml_result = rl_result = error = ml_error = None
     charts = {}
-
-    charts["membership"] = membership_plot(activity_key, cache["params"], selected_feature)
-    charts["importance"] = feature_importance_plot(activity_key, cache["importance"])
 
     if request.method == "POST":
         action = request.form.get("action", "evaluate")
-
-        if action == "change_activity":
-            activity_key = request.form.get("activity_key", "seaweed")
-            if activity_key not in ACTIVITIES:
-                activity_key = "seaweed"
-            cfg = ACTIVITIES[activity_key]
-            cache = AI_CACHE[activity_key]
-            features = list(cfg["features"].keys())
-            form_values = {f: 50 for f in features}
-            selected_feature = features[0]
-            charts["membership"] = membership_plot(activity_key, cache["params"], selected_feature)
-            charts["importance"] = feature_importance_plot(activity_key, cache["importance"])
-        else:
+        # If the module selector changed without submitting the switch button,
+        # never interpret values belonging to the previous module as new inputs.
+        rendered_activity = request.form.get("rendered_activity", activity_key)
+        if action not in {"change_activity", "reset"} and rendered_activity == activity_key:
+            form_values = {f: request.form.get(f, "") for f in features}
+            context = {key: request.form.get("ctx_" + key, "unknown") for key in field_specs}
+            selected_feature = request.form.get("selected_feature", features[0])
+            if selected_feature not in features:
+                selected_feature = features[0]
             try:
-                form_values = {f: float(request.form.get(f, 50)) for f in features}
-                selected_feature = request.form.get("selected_feature", features[0])
-                if selected_feature not in features:
-                    selected_feature = features[0]
+                scores = {}
+                for f, raw in form_values.items():
+                    if not str(raw).strip():
+                        raise ValueError(f"Lengkapi skor {cfg['features'][f]['label']} terlebih dahulu.")
+                    value = float(raw)
+                    if not np.isfinite(value) or not 0 <= value <= 100:
+                        raise ValueError(f"{cfg['features'][f]['label']} harus berada antara 0 dan 100.")
+                    scores[f] = value
+                context = normalize_field_context(activity_key, context)
+                result = cache["fuzzy"].evaluate(scores, context)
+            except (ValueError, TypeError, KeyError) as exc:
+                error = f"Periksa masukan: {exc}"
+            if result is not None:
+                try:
+                    X_new = pd.DataFrame([scores])[features]
+                    ml_pred = int(cache["model"].predict(X_new)[0])
+                    ml_prob = float(cache["model"].predict_proba(X_new)[0][1])
+                    ml_result = {
+                        "prediction": "tinggi" if ml_pred == 1 else "tidak tinggi",
+                        "probability": round(ml_prob, 3),
+                        "probability_percent": round(ml_prob * 100, 2),
+                        "accuracy": round(cache["accuracy"], 3),
+                    }
+                    charts["result"] = result_plot(cfg, result, ml_prob)
+                except Exception as exc:
+                    app.logger.exception("RF prediction failed for %s", activity_key)
+                    ml_error = "Prediksi RF tidak tersedia saat ini. Hasil FES tetap ditampilkan."
+                # Preserve the legacy processing prototype only, separately from FES.
+                if activity_key not in FIELD_MODULES:
+                    state, action_suggestion, q_value = suggest_action(cache["q_policy"], activity_key, scores)
+                    rl_result = {"state": state, "action": action_suggestion, "q_value": q_value}
+        elif action not in {"change_activity", "reset"}:
+            error = "Modul telah berubah. Isi indikator untuk modul baru sebelum evaluasi."
 
-                result = cache["fuzzy"].evaluate(form_values, {key: request.form.get("ctx_" + key, "unknown") for key in FIELD_CONTEXT.get(activity_key, {})})
-                if activity_key in FIELD_MODULES:
-                    result['recommendation'] += ' Gunakan /field-assessment untuk mengisi konteks lapangan lengkap.' 
-
-                X_new = pd.DataFrame([form_values])[features]
-                ml_pred = int(cache["model"].predict(X_new)[0])
-                ml_prob = float(cache["model"].predict_proba(X_new)[0][1])
-
-                state, action_suggestion, q_value = suggest_action(cache["q_policy"], activity_key, form_values)
-
-                ml_result = {
-                    "prediction": "tinggi" if ml_pred == 1 else "tidak tinggi",
-                    "probability": round(ml_prob, 3),
-                    "probability_percent": round(ml_prob * 100, 2),
-                    "accuracy": round(cache["accuracy"], 3),
-                }
-
-                rl_result = {
-                    "state": state,
-                    "action": action_suggestion,
-                    "q_value": q_value,
-                }
-
-                if activity_key in FIELD_MODULES:
-                    # Existing Q policy uses row-level rewards, not observed action outcomes.
-                    # It must not contradict the FES decision or be presented as validated.
-                    rl_result = None
-                charts["membership"] = membership_plot(activity_key, cache["params"], selected_feature)
-                charts["importance"] = feature_importance_plot(activity_key, cache["importance"])
-                charts["result"] = result_plot(cfg, result, ml_prob)
-
-            except Exception as exc:
-                error = f"Kesalahan sistem: {exc}"
-
+    charts["membership"] = membership_plot(activity_key, cache["params"], selected_feature)
+    charts["importance"] = feature_importance_plot(activity_key, cache["importance"])
+    semantic = [cfg["features"][f]["label"] for f, p in cache["params"].items() if p.get("source") == "semantic_fallback"]
+    audit = list(cache["data_audit"])
+    if semantic:
+        audit.append("Fungsi keanggotaan semantik (bukan kuartil empiris): " + ", ".join(semantic))
+    audit.append("Akurasi RF adalah hasil hold-out internal, bukan validasi lapangan independen.")
+    if activity_key == "processing":
+        audit.append("Asal data pengolahan belum diverifikasi; jangan mengklaim sebagai survei empiris.")
     return render_template(
-        "index.html",
-        activities=ACTIVITIES,
-        activity_key=activity_key,
-        cfg=cfg,
-        features=features,
-        form_values=form_values,
-        selected_feature=selected_feature,
-        adaptive_params=cache["params"],
-        result=result,
-        ml_result=ml_result,
-        rl_result=rl_result,
-        error=error,
-        charts=charts,
+        "index.html", activities=ACTIVITIES, activity_key=activity_key, cfg=cfg,
+        features=features, form_values=form_values, selected_feature=selected_feature,
+        adaptive_params=cache["params"], result=result, ml_result=ml_result,
+        rl_result=rl_result, error=error, ml_error=ml_error, charts=charts,
+        field_specs=field_specs, context=context, data_audit=audit,
+        fes_version=FES_VERSION, rf_features=list(cache["importance"]["label"]),
     )
 
 
@@ -1946,78 +1929,16 @@ def hook_nature_page():
     )
 
 
-# ============================================================
-# 11. FIELD ASSESSMENT PAGE (standalone, no new external template)
-# ============================================================
-FIELD_PAGE = '''<!doctype html>
-<html lang="id"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SIPERI | Evaluasi Konteks Lapangan</title>
-<style>
-*{box-sizing:border-box}body{margin:0;background:#f1f5f7;color:#152e3a;font:16px/1.55 system-ui,sans-serif}main{max-width:980px;margin:auto;padding:24px}h1{font-size:clamp(24px,4vw,36px);margin:10px 0}h2{font-size:20px;margin-top:0}a{color:#075b73}section,form.panel{background:white;border:1px solid #d1dee3;border-radius:12px;padding:22px;margin:18px 0}label{display:block;font-weight:600}small{display:block;color:#4b626d;font-weight:400;margin:4px 0 8px}input,select,button{font:inherit}input,select{width:100%;padding:10px;border:1px solid #9cb1bb;border-radius:6px;background:white;color:#152e3a}button{padding:11px 16px;background:#075b73;color:white;border:0;border-radius:7px;cursor:pointer;margin-top:12px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:16px}.score{background:#eef4f5;border-radius:8px;padding:14px}.score strong{font-size:27px;display:block}.notice{border-left:4px solid #ad7621;padding:10px 14px;background:#fff7e8}.rule{padding:9px 0;border-bottom:1px solid #d1dee3}footer{font-size:14px;color:#4b626d}button:focus,a:focus,input:focus,select:focus{outline:3px solid #81b4c6;outline-offset:2px}
-</style></head><body><main>
-<a href="/">← SIPERI utama</a><h1>Evaluasi FES berbasis konteks lapangan</h1>
-<p>Versi {{ version }} · Penyempurnaan aturan berdasarkan wawancara pelaku usaha. Gunakan kondisi yang diketahui sebelum keputusan. Skor adalah indeks ordinal, bukan probabilitas atau izin keselamatan.</p>
-<form class="panel" method="get" action="/field-assessment"><label for="module">Modul</label><select id="module" name="activity_key">{% for key, cfg in modules.items() %}<option value="{{ key }}" {% if key==activity %}selected{% endif %}>{{ cfg.name }}</option>{% endfor %}</select><button type="submit">Pilih modul</button></form>
-{% if audit %}<section class="notice"><strong>Catatan kualitas data pelatihan</strong><ul>{% for item in audit %}<li>{{ item }}</li>{% endfor %}</ul>Skala semantik digunakan jika kuartil tidak memadai; hasil RF bukan bukti validasi independen.</section>{% endif %}
-{% if error %}<section class="notice" role="alert">{{ error }}</section>{% endif %}
-<form method="post" action="/field-assessment"><input type="hidden" name="activity_key" value="{{ activity }}">
-<section><h2>1. Indikator FES awal (0–100)</h2><p>Masukkan skor berdasarkan pengamatan. Jika belum diketahui, jangan menebak nilai; lengkapi informasi terlebih dahulu. Nilai tidak otomatis diisi 50.</p><div class="grid">{% for key, f in features.items() %}<div><label for="f_{{ key }}">{{ f.label }}</label><small>{{ f.help }}</small><input id="f_{{ key }}" name="{{ key }}" type="number" min="0" max="100" step="any" required value="{{ values.get(key, '') }}"></div>{% endfor %}</div></section>
-<section><h2>2. Konteks keputusan di lapangan</h2><p>Pilih belum diketahui bila belum diperiksa. Variabel ini tidak digunakan untuk pelatihan Random Forest.</p><div class="grid">{% for key, spec in fields.items() %}<div><label for="c_{{ key }}">{{ spec[0] }}</label><select id="c_{{ key }}" name="ctx_{{ key }}">{% for val, label in spec[1].items() %}<option value="{{ val }}" {% if context.get(key,'unknown')==val %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>{% endfor %}</div><button type="submit">Evaluasi FES</button></section></form>
-{% if result %}<section aria-live="polite"><h2>3. Hasil evaluasi</h2><div class="grid"><div class="score">Risiko gabungan <strong>{{ result.risk_score }} / 100</strong>{{ result.risk_category }}<small>Fuzzy dasar: {{ result.base_risk_score }}</small></div><div class="score">Kelayakan rencana saat ini <strong>{{ result.performance_score }} / 100</strong>{{ result.performance_category }}<small>Fuzzy dasar: {{ result.base_performance_score }}</small></div></div><h3>Rekomendasi</h3><p>{{ result.recommendation }}</p><h3>Aturan konteks aktif</h3>{% for rule in result.field_rules %}<div class="rule"><strong>{{ rule.id }} · {{ rule.dimension }}</strong><br>{{ rule.message }}</div>{% else %}<p>Tidak ada aturan tambahan yang aktif.</p>{% endfor %}<p class="notice">Hasil berbasis skor dan keterangan pengguna; tidak menggantikan prakiraan resmi, pemeriksaan armada atau penilaian keselamatan setempat. Ambang keputusan masih bersifat usulan pakar dan perlu validasi independen.</p></section>{% endif %}
-<footer>Penilaian ini hanya menampilkan FES; model Random Forest dan data pelatihan tetap terpisah. Rekomendasi Q-learning tidak digunakan pada halaman ini.</footer>
-</main></body></html>'''
-
-
+# Legacy bookmark compatibility: the assessment now belongs to Sistem Utama.
 @app.route('/field-assessment', methods=['GET', 'POST'])
 def field_assessment_page():
-    activity = request.values.get('activity_key', 'seaweed')
+    if request.method == 'POST':
+        # Retain submissions from a stale copy of the old form.
+        return redirect(url_for('index', _anchor='hasil-evaluasi'), code=307)
+    activity = request.args.get('activity_key', 'seaweed')
     if activity not in FIELD_MODULES:
         activity = 'seaweed'
-    features = ACTIVITIES[activity]['features']
-    fields = FIELD_CONTEXT[activity]
-    values = {}
-    context = {}
-    result = None
-    error = None
-    if request.method == 'POST':
-        values = {key: request.form.get(key, '') for key in features}
-        context = {key: request.form.get('ctx_' + key, 'unknown') for key in fields}
-        try:
-            scores = {key: float(val) for key, val in values.items()}
-            result = AI_CACHE[activity]['fuzzy'].evaluate(scores, context)
-        except (ValueError, KeyError, TypeError) as exc:
-            error = 'Periksa kelengkapan dan rentang input: ' + str(exc)
-    return render_template_string(FIELD_PAGE, version=FES_VERSION,
-        modules={key: cfg for key, cfg in ACTIVITIES.items() if key in FIELD_MODULES},
-        activity=activity, features=features, fields=fields, values=values,
-        context=context, result=result, error=error, audit=AI_CACHE[activity]["data_audit"] + ["Skala semantik untuk: " + ", ".join(ACTIVITIES[activity]["features"][f]["label"] for f,p in AI_CACHE[activity]["params"].items() if p.get("source") == "semantic_fallback")])
-
-
-@app.after_request
-def add_field_assessment_link(response):
-    # Keep existing index.html untouched. Add a constant navigation link only to
-    # HTML responses from the existing main page, when a body tag is present.
-    if request.path == '/' and response.status_code == 200 and response.mimetype == 'text/html' and not response.direct_passthrough:
-        import re
-        banner = ('<div style="padding:12px 16px;background:#e6f2f4;color:#123743;text-align:center;font:16px system-ui,sans-serif">'
-                  '<a style="color:#075b73;font-weight:600" href="/field-assessment">Evaluasi FES dengan konteks lapangan (pembaruan)</a></div>')
-        key = request.form.get('activity_key', 'seaweed')
-        if key not in AI_CACHE:
-            key = 'seaweed'
-        cache = AI_CACHE[key]
-        semantic = [ACTIVITIES[key]['features'][f]['label'] for f, p in cache['params'].items() if p.get('source') == 'semantic_fallback']
-        notes = list(cache['data_audit'])
-        if semantic:
-            notes.append('Fungsi keanggotaan semantik (bukan kuartil empiris): ' + ', '.join(semantic))
-        notes.append('Akurasi RF adalah hasil hold-out internal, bukan validasi lapangan independen.')
-        if key == 'processing':
-            notes.append('Asal data pengolahan belum diverifikasi; jangan mengklaim sebagai survei empiris.')
-        banner += '<details style="padding:12px 16px;background:#fff7e8;color:#51390e"><summary>Catatan kualitas data dan batasan model</summary><ul>' + ''.join('<li>' + escape(n) + '</li>' for n in notes) + '</ul></details>'
-        html = response.get_data(as_text=True)
-        updated = re.sub(r'(<body\b[^>]*>)', lambda match: match.group(1) + banner, html, count=1, flags=re.I)
-        if updated != html:
-            response.set_data(updated)
-    return response
+    return redirect(url_for('index', activity_key=activity, _anchor='main-evaluation-form'), code=302)
 
 
 if __name__ == "__main__":
